@@ -1,0 +1,9 @@
+fastapi<1.0,>=0.115
+pydantic<3.0,>=2.9
+uvicorn[standard]<1.0,>=0.32
+
+[dev]
+pytest<9.0,>=8.3
+
+[rl]
+torch<3.0,>=2.5
