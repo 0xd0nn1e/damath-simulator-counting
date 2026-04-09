@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 
 type Player = "light" | "dark";
 type PieceKind = "man" | "dama";
@@ -17,6 +17,7 @@ type GameState = {
   scores: { light: number; dark: number };
   final_scores?: { light: number; dark: number } | null;
   is_over?: boolean;
+  end_reason?: "no_moves" | "repetition" | null;
   pieces: Piece[];
   winner: Player | null;
 };
@@ -42,8 +43,26 @@ type Move = {
 type ScoreSheetEntry = {
   turn: number;
   player: Player;
-  moveText: string;
+  move: Move;
+  piecePlayer: Player;
+  pieceValue: number;
   scoreText: string;
+};
+
+type MoveAnimation = {
+  pieceId: string;
+  piecePlayer: Player;
+  pieceKind: PieceKind;
+  pieceValue: number;
+  from: { row: number; col: number };
+  to: { row: number; col: number };
+  captures: Array<{
+    player: Player;
+    kind: PieceKind;
+    value: number;
+    row: number;
+    col: number;
+  }>;
 };
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
@@ -106,10 +125,22 @@ function App() {
   const [usingFallback, setUsingFallback] = useState(false);
   const [lastMoveSummary, setLastMoveSummary] = useState<string | null>(null);
   const [scoreSheet, setScoreSheet] = useState<ScoreSheetEntry[]>([]);
+  const [moveAnimation, setMoveAnimation] = useState<MoveAnimation | null>(null);
+  const [animationPhase, setAnimationPhase] = useState<"from" | "to">("from");
+  const [showEndModal, setShowEndModal] = useState(false);
+  const animationTimeoutRef = useRef<number | null>(null);
 
   useEffect(() => {
     void refreshGame();
   }, []);
+
+  useEffect(() => {
+    if (game.is_over) {
+      setShowEndModal(true);
+    } else {
+      setShowEndModal(false);
+    }
+  }, [game.is_over]);
 
   async function refreshGame() {
     setIsBusy(true);
@@ -151,6 +182,7 @@ function App() {
       }
       setScoreSheet([]);
       setLastMoveSummary("Board reset to the starting position.");
+      setShowEndModal(false);
       await refreshGame();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Reset failed");
@@ -176,6 +208,28 @@ function App() {
       await refreshGame();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Coin toss failed");
+      setIsBusy(false);
+    }
+  }
+
+  async function handleUndo() {
+    if (usingFallback || game.move_number <= 1) {
+      return;
+    }
+
+    setIsBusy(true);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/v1/game/undo`, { method: "POST" });
+      if (!response.ok) {
+        const payload = (await response.json()) as { detail?: string };
+        throw new Error(payload.detail ?? `Undo failed with ${response.status}`);
+      }
+
+      setScoreSheet((current) => current.slice(0, -1));
+      setLastMoveSummary("Undid the last move.");
+      await refreshGame();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Undo failed");
       setIsBusy(false);
     }
   }
@@ -221,13 +275,16 @@ function App() {
       const movePayload = (await response.json()) as { game: GameState };
       const delta = scoreDelta(previousGame, movePayload.game, move.player);
       const movingPiece = previousGame.pieces.find((piece) => piece.id === move.piece_id);
-      setLastMoveSummary(buildMoveSummary(move, delta));
+      startMoveAnimation(move, movingPiece);
+      setLastMoveSummary(buildMoveSummary(move, delta, movingPiece));
       setScoreSheet((current) => [
         ...current,
         {
           turn: previousGame.move_number,
           player: move.player,
-          moveText: formatScoreSheetMove(move, movingPiece),
+          move,
+          piecePlayer: movingPiece?.player ?? move.player,
+          pieceValue: movingPiece?.value ?? 0,
           scoreText: delta === 0 ? "" : formatScore(delta),
         },
       ]);
@@ -236,6 +293,38 @@ function App() {
       setError(err instanceof Error ? err.message : "Move failed");
       setIsBusy(false);
     }
+  }
+
+  function startMoveAnimation(move: Move, movingPiece?: Piece) {
+    if (animationTimeoutRef.current) {
+      window.clearTimeout(animationTimeoutRef.current);
+    }
+
+    setMoveAnimation({
+      pieceId: move.piece_id,
+      piecePlayer: movingPiece?.player ?? move.player,
+      pieceKind: movingPiece?.kind ?? move.piece_kind,
+      pieceValue: movingPiece?.value ?? 0,
+      from: move.from,
+      to: move.to,
+      captures: move.captures.map((capture) => ({
+        player: capture.player,
+        kind: capture.kind,
+        value: capture.value,
+        row: capture.row,
+        col: capture.col,
+      })),
+    });
+    setAnimationPhase("from");
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        setAnimationPhase("to");
+      });
+    });
+
+    animationTimeoutRef.current = window.setTimeout(() => {
+      setMoveAnimation(null);
+    }, 460);
   }
 
   const pieceMap = new Map<string, Piece>();
@@ -251,6 +340,8 @@ function App() {
   const lightEntries = scoreSheet.filter((entry) => entry.player === "light");
   const rowCount = Math.max(darkEntries.length, lightEntries.length, 8);
   const displayedScores = game.is_over && game.final_scores ? game.final_scores : game.scores;
+  const remaining = computeRemainingTotals(game.pieces);
+  const isNoMoves = game.is_over && game.end_reason === "no_moves";
 
   return (
     <main className="page">
@@ -307,16 +398,26 @@ function App() {
         <section className="panel">
           <div className="panel-header">
             <h2>Board</h2>
-            {!usingFallback ? (
-              <div className="scoresheet-turn compact" aria-label="Current turn">
-                <span className={`turn-indicator blue ${game.turn === "light" ? "active" : ""}`}>
-                  Blue <span className="turn-dot" aria-hidden="true" />
-                </span>
-                <span className={`turn-indicator red ${game.turn === "dark" ? "active" : ""}`}>
-                  Red <span className="turn-dot" aria-hidden="true" />
-                </span>
-              </div>
-            ) : null}
+            <div className="panel-actions">
+              {!usingFallback ? (
+                <div className="scoresheet-turn compact" aria-label="Current turn">
+                  <span className={`turn-indicator blue ${game.turn === "light" ? "active" : ""}`}>
+                    Blue <span className="turn-dot" aria-hidden="true" />
+                  </span>
+                  <span className={`turn-indicator red ${game.turn === "dark" ? "active" : ""}`}>
+                    Red <span className="turn-dot" aria-hidden="true" />
+                  </span>
+                </div>
+              ) : null}
+              <button
+                className="reset-button compact undo-button"
+                type="button"
+                onClick={() => void handleUndo()}
+                disabled={isBusy || usingFallback || game.move_number <= 1}
+              >
+                Undo
+              </button>
+            </div>
           </div>
 
           {error ? <p>{error}</p> : null}
@@ -330,6 +431,7 @@ function App() {
                 const isSelected = piece?.id === selectedPieceId;
                 const isTarget = selectedTargetMap.has(keyFor(rowIndex, colIndex));
                 const isMovableCurrentTurnPiece = !!piece && !usingFallback && piece.player === game.turn && movablePieceIds.has(piece.id);
+                const isAnimatingPiece = !!moveAnimation && piece?.id === moveAnimation.pieceId;
 
                 return (
                   <button
@@ -340,7 +442,7 @@ function App() {
                     disabled={isBusy}
                   >
                     <span className="operator">{operator}</span>
-                    {piece ? (
+                    {piece && !isAnimatingPiece ? (
                       <div className={`piece ${piece.player} ${piece.kind === "dama" ? "dama" : ""} ${isMovableCurrentTurnPiece ? "active" : ""}`}>
                         {piece.kind === "dama" ? <span>D{piece.value}</span> : <span>{piece.value}</span>}
                       </div>
@@ -354,6 +456,41 @@ function App() {
                 );
               }),
             )}
+            {moveAnimation ? (
+              <div className="board-overlay" aria-hidden="true">
+                <div
+                  className={`piece overlay moving ${moveAnimation.piecePlayer} ${moveAnimation.pieceKind === "dama" ? "dama" : ""} ${
+                    animationPhase === "to" ? "to" : ""
+                  }`}
+                  style={
+                    {
+                      "--from-row": moveAnimation.from.row,
+                      "--from-col": moveAnimation.from.col,
+                      "--to-row": moveAnimation.to.row,
+                      "--to-col": moveAnimation.to.col,
+                    } as CSSProperties
+                  }
+                >
+                  {moveAnimation.pieceKind === "dama" ? <span>D{moveAnimation.pieceValue}</span> : <span>{moveAnimation.pieceValue}</span>}
+                </div>
+                {moveAnimation.captures.map((capture, index) => (
+                  <div
+                    key={`${capture.player}-${capture.row}-${capture.col}-${index}`}
+                    className={`piece overlay ghost ${capture.player} ${capture.kind === "dama" ? "dama" : ""} ${
+                      animationPhase === "to" ? "fade" : ""
+                    }`}
+                    style={
+                      {
+                        "--row": capture.row,
+                        "--col": capture.col,
+                      } as CSSProperties
+                    }
+                  >
+                    {capture.kind === "dama" ? <span>D{capture.value}</span> : <span>{capture.value}</span>}
+                  </div>
+                ))}
+              </div>
+            ) : null}
           </div>
         </section>
 
@@ -402,13 +539,35 @@ function App() {
                 const lightEntry = lightEntries[index];
                 return (
                   <div key={`row-${index}`} className="scoresheet-row">
-                    <span className="move-cell">{darkEntry ? `${darkEntry.turn}. ${darkEntry.moveText}` : ""}</span>
+                    <span className="move-cell">
+                      {darkEntry
+                        ? `${darkEntry.turn}. ${formatScoreSheetMove(darkEntry.move, {
+                            player: darkEntry.piecePlayer,
+                            value: darkEntry.pieceValue,
+                          })}`
+                        : ""}
+                    </span>
                     <span className="score-cell">{darkEntry?.scoreText ?? ""}</span>
-                    <span className="move-cell">{lightEntry ? `${lightEntry.turn}. ${lightEntry.moveText}` : ""}</span>
+                    <span className="move-cell">
+                      {lightEntry
+                        ? `${lightEntry.turn}. ${formatScoreSheetMove(lightEntry.move, {
+                            player: lightEntry.piecePlayer,
+                            value: lightEntry.pieceValue,
+                          })}`
+                        : ""}
+                    </span>
                     <span className="score-cell">{lightEntry?.scoreText ?? ""}</span>
                   </div>
                 );
               })}
+              {isNoMoves ? (
+                <div className="scoresheet-row scoresheet-remaining" aria-label="Remaining chips">
+                  <span className="move-cell total-label">Remaining</span>
+                  <span className="score-cell">{formatScore(remaining.darkValue)}</span>
+                  <span className="move-cell total-label">Remaining</span>
+                  <span className="score-cell">{formatScore(remaining.lightValue)}</span>
+                </div>
+              ) : null}
               <div className="scoresheet-row scoresheet-total" aria-label="Total scores">
                 <span className="move-cell total-label">Total</span>
                 <span className="score-cell">{formatScore(displayedScores.dark)}</span>
@@ -419,6 +578,47 @@ function App() {
           </div>
         </aside>
       </section>
+      {showEndModal ? (
+        <div className="modal-scrim" role="dialog" aria-modal="true" aria-label="Game over summary">
+          <div className="modal-card">
+            <div className="modal-header">
+              <h2>{game.winner ? `${displayPlayer(game.winner)} wins` : "Draw"}</h2>
+              <button className="reset-button compact" type="button" onClick={() => setShowEndModal(false)}>
+                Close
+              </button>
+            </div>
+            <p className="modal-subtitle">
+              {game.end_reason === "no_moves"
+                ? "No more legal moves."
+                : game.end_reason === "repetition"
+                  ? "Game ended by repetition."
+                  : "Game ended."}
+            </p>
+            <div className="modal-grid">
+              <div className="modal-metric">
+                <span className="metric-label">Red total</span>
+                <span className="metric-value">{formatScore(displayedScores.dark)}</span>
+              </div>
+              <div className="modal-metric">
+                <span className="metric-label">Blue total</span>
+                <span className="metric-value">{formatScore(displayedScores.light)}</span>
+              </div>
+              <div className="modal-metric">
+                <span className="metric-label">Red chips left</span>
+                <span className="metric-value">
+                  {remaining.darkCount} ({formatScore(remaining.darkValue)})
+                </span>
+              </div>
+              <div className="modal-metric">
+                <span className="metric-label">Blue chips left</span>
+                <span className="metric-value">
+                  {remaining.lightCount} ({formatScore(remaining.lightValue)})
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </main>
   );
 }
@@ -434,8 +634,8 @@ function scoreDelta(previousGame: GameState, nextGame: GameState, player: Player
   return nextGame.scores.light - previousGame.scores.light;
 }
 
-function buildMoveSummary(move: Move, delta: number) {
-  const pieceLabel = formatPieceLabel(move.player, move.piece_id);
+function buildMoveSummary(move: Move, delta: number, piece?: Piece) {
+  const pieceLabel = piece ? formatPieceToken(piece.player, piece.value) : formatPieceLabel(move.player, move.piece_id);
   if (!move.is_capture) {
     return `${pieceLabel} moved to (${move.to.row}, ${move.to.col}).`;
   }
@@ -445,20 +645,20 @@ function buildMoveSummary(move: Move, delta: number) {
   return `${pieceLabel} completed ${captureLabel} to (${move.to.row}, ${move.to.col}).${scoreLabel}`;
 }
 
-function formatScoreSheetMove(move: Move, piece?: Piece) {
-  const pieceLabel = piece ? `${displayPlayer(piece.player)} ${piece.value}` : formatPieceLabel(move.player, move.piece_id);
+function formatScoreSheetMove(move: Move, piece?: { player: Player; value: number }) {
+  const pieceLabel = piece ? formatPieceToken(piece.player, piece.value) : formatPieceLabel(move.player, move.piece_id);
 
   if (!move.is_capture || move.captures.length === 0) {
-    return `${pieceLabel} -> (${move.to.row}, ${move.to.col})`;
+    return `${pieceLabel} \u2192 (${move.to.row}, ${move.to.col})`;
   }
 
   const operations = move.captures.map((capture, index) => {
     const step = move.path[index];
     const operatorSymbol = step ? formatOperationSymbol(operators[step.row][step.col]) : "?";
-    return `${pieceLabel} ${operatorSymbol} ${displayPlayer(capture.player)} ${capture.value}`;
+    return `${pieceLabel} ${operatorSymbol} ${formatPieceToken(capture.player, capture.value)}`;
   });
 
-  return `${operations.join(", ")} -> (${move.to.row}, ${move.to.col})`;
+  return `${operations.join(", ")} \u2192 (${move.to.row}, ${move.to.col})`;
 }
 
 function formatOperationSymbol(operator: string) {
@@ -483,6 +683,30 @@ function displayPlayer(player: Player) {
 
 function formatPieceLabel(player: Player, pieceId: string) {
   return pieceId.replace(player, displayPlayer(player).toLowerCase());
+}
+
+function formatPieceToken(player: Player, value: number) {
+  return `${player === "dark" ? "R" : "B"}${value}`;
+}
+
+function computeRemainingTotals(pieces: Piece[]) {
+  let darkValue = 0;
+  let lightValue = 0;
+  let darkCount = 0;
+  let lightCount = 0;
+
+  pieces.forEach((piece) => {
+    const value = piece.value * (piece.kind === "dama" ? 2 : 1);
+    if (piece.player === "dark") {
+      darkValue += value;
+      darkCount += 1;
+    } else {
+      lightValue += value;
+      lightCount += 1;
+    }
+  });
+
+  return { darkValue, lightValue, darkCount, lightCount };
 }
 
 export default App;

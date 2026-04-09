@@ -1,21 +1,20 @@
 from __future__ import annotations
 
+import math
+
 from damaths_sim.engine.constants import Operator
 
 
-SCORE_DECIMAL_PLACES = 3
-
-
 def round_score(value: float) -> float:
-    rounded = round(value, SCORE_DECIMAL_PLACES)
-    return 0.0 if rounded == 0 else rounded
+    floored = math.floor(value)
+    return 0.0 if floored == 0 else float(floored)
 
 
 def apply_operator(left: float, right: float, operator_symbol: str) -> float:
     if operator_symbol == Operator.ADD:
         return left + right
     if operator_symbol == Operator.SUB:
-        return left - right
+        return abs(left - right)
     if operator_symbol == Operator.MUL:
         return left * right
     if operator_symbol == Operator.DIV:

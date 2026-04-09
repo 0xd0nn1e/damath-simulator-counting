@@ -22,10 +22,12 @@ app.add_middleware(
 )
 
 _current_game: GameState = initial_counting_state()
+_history: list[GameState] = []
 
 
 def reset_game_state() -> GameState:
     global _current_game
+    _history.clear()
     _current_game = initial_counting_state()
     return _current_game
 
@@ -65,6 +67,7 @@ def post_move(payload: MoveRequest) -> GameStateResponse:
     global _current_game
 
     try:
+        _history.append(_current_game.model_copy(deep=True))
         _current_game = apply_move(_current_game, payload.piece_id, payload.to.row, payload.to.col)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -84,8 +87,20 @@ def coin_toss() -> GameStateResponse:
         )
 
     starter = random.choice([Player.DARK, Player.LIGHT])
+    _history.append(game.model_copy(deep=True))
     next_state = game.model_copy(deep=True)
     next_state.turn = starter
     _current_game = next_state
 
+    return GameStateResponse(game=_current_game)
+
+
+@app.post("/api/v1/game/undo", response_model=GameStateResponse)
+def undo_last_action() -> GameStateResponse:
+    global _current_game
+
+    if not _history:
+        raise HTTPException(status_code=400, detail="No moves to undo.")
+
+    _current_game = _history.pop()
     return GameStateResponse(game=_current_game)
